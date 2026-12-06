@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Pencil, Plus, Search, ShieldAlert, Trash2, UserPlus } from 'lucide-react';
 import { toast } from 'sonner';
 import { PageHeader } from '@/components/common/PageHeader';
@@ -28,9 +28,16 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { createManagedUser, logAudit, replaceUserAssignments, updateProfile } from '@/lib/api';
+import {
+  createServerInvitation,
+  fetchServerUsers,
+  isApiAuthMode,
+  updateServerUser,
+} from '@/lib/auth-api';
 import { formatDateTime, initials } from '@/lib/format';
+import { useAuth } from '@/contexts/AuthContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
-import type { Branch, ModuleKey, Profile, Role, RoleAssignmentInput } from '@/types/types';
+import type { Branch, ModuleKey, Profile, Role, RoleAssignmentInput, UserRole } from '@/types/types';
 import SchoolPositionAssignmentsPanel from './SchoolPositionAssignmentsPanel';
 
 interface AssignmentDraft {
@@ -159,6 +166,7 @@ function AssignmentEditor({
 }
 
 export default function UsersPage() {
+  const { profile: authProfile } = useAuth();
   const {
     profiles,
     roles,
@@ -173,6 +181,14 @@ export default function UsersPage() {
     branchName,
     refresh,
   } = useWorkspace();
+  const apiMode = isApiAuthMode();
+  const canManageUsers = apiMode
+    ? Boolean(authProfile?.is_platform_admin || authProfile?.role === 'admin')
+    : isAdmin;
+  const [serverProfiles, setServerProfiles] = useState<Profile[]>([]);
+  const [serverUsersLoading, setServerUsersLoading] = useState(apiMode);
+  const [invitationUrl, setInvitationUrl] = useState('');
+  const visibleProfiles = apiMode ? serverProfiles : profiles;
 
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
@@ -184,18 +200,25 @@ export default function UsersPage() {
     email: '',
     password: '',
     isActive: true,
+    tenantId: '',
+    role: 'user' as UserRole,
   });
   const [createAssignments, setCreateAssignments] = useState<AssignmentDraft[]>([]);
   const [creating, setCreating] = useState(false);
 
   const [editTarget, setEditTarget] = useState<Profile | null>(null);
-  const [editForm, setEditForm] = useState({ firstName: '', lastName: '', isActive: true });
+  const [editForm, setEditForm] = useState({
+    firstName: '',
+    lastName: '',
+    isActive: true,
+    role: 'user' as UserRole,
+  });
   const [editAssignments, setEditAssignments] = useState<AssignmentDraft[]>([]);
   const [savingEdit, setSavingEdit] = useState(false);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return profiles.filter((profile) => {
+    return visibleProfiles.filter((profile) => {
       const haystack = `${profile.first_name} ${profile.last_name} ${profile.email}`.toLowerCase();
       const matchesQuery = needle.length === 0 || haystack.includes(needle);
       const matchesStatus =
@@ -203,9 +226,36 @@ export default function UsersPage() {
         (statusFilter === 'active' ? profile.is_active : !profile.is_active);
       return matchesQuery && matchesStatus;
     });
-  }, [profiles, query, statusFilter]);
+  }, [visibleProfiles, query, statusFilter]);
 
   const usersPagination = usePagination(filtered);
+
+  useEffect(() => {
+    if (!apiMode) return;
+    if (!canManageUsers) {
+      setServerUsersLoading(false);
+      return;
+    }
+
+    let active = true;
+    setServerUsersLoading(true);
+    fetchServerUsers()
+      .then((users) => {
+        if (active) setServerProfiles(users);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          toast.error(error instanceof Error ? error.message : 'Could not load staff accounts.');
+        }
+      })
+      .finally(() => {
+        if (active) setServerUsersLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [apiMode, canManageUsers]);
 
   const effectiveRoles = useMemo(() => {
     if (roles.length > 0) return roles;
@@ -242,7 +292,16 @@ export default function UsersPage() {
   }
 
   function openCreate() {
-    setCreateForm({ firstName: '', lastName: '', email: '', password: '', isActive: true });
+    setInvitationUrl('');
+    setCreateForm({
+      firstName: '',
+      lastName: '',
+      email: '',
+      password: '',
+      isActive: true,
+      tenantId: authProfile?.tenant_id ?? '',
+      role: 'user',
+    });
     setCreateAssignments([newDraft()]);
     setCreateOpen(true);
   }
@@ -253,6 +312,7 @@ export default function UsersPage() {
       firstName: profile.first_name,
       lastName: profile.last_name,
       isActive: profile.is_active,
+      role: profile.role,
     });
     setEditAssignments(
       assignmentsFor(profile.id).map((assignment) => ({
@@ -275,11 +335,15 @@ export default function UsersPage() {
       toast.error('Enter a valid email address.');
       return;
     }
-    if (createForm.password.length < 8) {
+    if (!apiMode && createForm.password.length < 8) {
       toast.error('Password must be at least 8 characters long.');
       return;
     }
-    const assignmentError = validateAssignments(createAssignments, effectiveRoles);
+    if (apiMode && !createForm.tenantId.trim()) {
+      toast.error('A school tenant ID is required to send an invitation.');
+      return;
+    }
+    const assignmentError = apiMode ? null : validateAssignments(createAssignments, effectiveRoles);
     if (assignmentError) {
       toast.error(assignmentError);
       return;
@@ -287,6 +351,22 @@ export default function UsersPage() {
     const payloadAssignments = toAssignments(createAssignments);
     setCreating(true);
     try {
+      if (apiMode) {
+        const invitation = await createServerInvitation({
+          email,
+          firstName,
+          lastName,
+          tenantId: createForm.tenantId.trim(),
+          role: createForm.role,
+        });
+        setInvitationUrl(
+          `${window.location.origin}/accept-invitation?token=${encodeURIComponent(invitation.token)}`,
+        );
+        setServerProfiles(await fetchServerUsers());
+        toast.success('Invitation created. Copy the link and share it with the staff member.');
+        return;
+      }
+
       await createManagedUser({
         email,
         password: createForm.password,
@@ -325,12 +405,33 @@ export default function UsersPage() {
       toast.error('First name and last name are required.');
       return;
     }
-    const assignmentError = validateAssignments(editAssignments, effectiveRoles);
+    const assignmentError = apiMode ? null : validateAssignments(editAssignments, effectiveRoles);
     if (assignmentError) {
       toast.error(assignmentError);
       return;
     }
     const tenantId = editTarget.tenant_id ?? tenant?.id ?? schools[0]?.school_id;
+    if (apiMode) {
+      setSavingEdit(true);
+      try {
+        const updated = await updateServerUser(editTarget.id, {
+          firstName,
+          lastName,
+          role: editForm.role,
+          isActive: editForm.isActive,
+        });
+        setServerProfiles((current) =>
+          current.map((profile) => (profile.id === updated.id ? updated : profile)),
+        );
+        setEditTarget(null);
+        toast.success('Staff account updated.');
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Could not update the staff account.');
+      } finally {
+        setSavingEdit(false);
+      }
+      return;
+    }
     if (!tenantId) {
       toast.error('Tenant context is unavailable. Please select a school first.');
       return;
@@ -378,7 +479,7 @@ export default function UsersPage() {
     }
   }
 
-  if (loading) {
+  if (loading || (apiMode && serverUsersLoading)) {
     return (
       <div className="space-y-6">
         <PageHeader eyebrow="Access control" title="Staff accounts" description="Loading staff accounts." />
@@ -394,7 +495,7 @@ export default function UsersPage() {
         title="Staff accounts"
         description="Every staff member signs in with a tenant email address and reaches only the branches granted by their roles."
         actions={
-          isAdmin ? (
+          canManageUsers ? (
             <Button size="sm" className="h-8" onClick={openCreate}>
               <UserPlus />
               New staff account
@@ -403,7 +504,7 @@ export default function UsersPage() {
         }
       />
 
-      {!isAdmin ? (
+      {!canManageUsers ? (
         <div className="flex items-start gap-3 rounded-sm border border-border bg-secondary/40 px-4 py-3">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-secondary-foreground" />
           <div>
@@ -419,7 +520,7 @@ export default function UsersPage() {
       <Tabs defaultValue="accounts" className="space-y-4">
         <TabsList>
           <TabsTrigger value="accounts">Staff accounts</TabsTrigger>
-          {isAdmin ? <TabsTrigger value="positions">Staff positions</TabsTrigger> : null}
+          {!apiMode && isAdmin ? <TabsTrigger value="positions">Staff positions</TabsTrigger> : null}
         </TabsList>
 
         <TabsContent value="accounts" className="mt-0">
@@ -428,7 +529,7 @@ export default function UsersPage() {
           <div>
             <CardTitle className="text-base">Account register</CardTitle>
             <p className="text-sm text-muted-foreground">
-              {profiles.length} staff {profiles.length === 1 ? 'account' : 'accounts'} in this tenant.
+              {visibleProfiles.length} staff {visibleProfiles.length === 1 ? 'account' : 'accounts'} in this tenant.
             </p>
           </div>
           <div className="flex flex-col gap-2 md:flex-row md:items-center">
@@ -463,14 +564,14 @@ export default function UsersPage() {
           {filtered.length === 0 ? (
             <div className="p-5">
               <EmptyState
-                title={profiles.length === 0 ? 'No staff accounts yet' : 'No accounts match'}
+                title={visibleProfiles.length === 0 ? 'No staff accounts yet' : 'No accounts match'}
                 description={
-                  profiles.length === 0
+                  visibleProfiles.length === 0
                     ? 'Create the first staff account to grant access to the console.'
                     : 'Adjust the search term or status filter to see more accounts.'
                 }
                 action={
-                  isAdmin && profiles.length === 0 ? (
+                  canManageUsers && visibleProfiles.length === 0 ? (
                     <Button size="sm" className="h-8" onClick={openCreate}>
                       <UserPlus />
                       New staff account
@@ -495,7 +596,7 @@ export default function UsersPage() {
                   </thead>
                   <tbody>
                     {usersPagination.pageItems.map((profile) => {
-                    const userAssignments = assignmentsFor(profile.id);
+                    const userAssignments = apiMode ? [] : assignmentsFor(profile.id);
                     return (
                       <tr key={profile.id} className="border-b border-border/60 last:border-0">
                         <td className="whitespace-nowrap px-5 py-3">
@@ -526,7 +627,12 @@ export default function UsersPage() {
                           {profile.last_login_at ? formatDateTime(profile.last_login_at) : 'Never'}
                         </td>
                         <td className="whitespace-nowrap px-5 py-3">
-                          {userAssignments.length === 0 ? (
+                          {apiMode ? (
+                            <StatusBadge
+                              label={profile.role === 'admin' ? 'Administrator' : 'Staff'}
+                              tone="ink"
+                            />
+                          ) : userAssignments.length === 0 ? (
                             <span className="text-xs text-muted-foreground">No roles</span>
                           ) : (
                             <div className="flex flex-wrap gap-1">
@@ -542,7 +648,7 @@ export default function UsersPage() {
                         </td>
                         <td className="whitespace-nowrap px-5 py-3">
                           <div className="flex items-center justify-end">
-                            {isAdmin ? (
+                            {canManageUsers ? (
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -578,7 +684,7 @@ export default function UsersPage() {
 
         </TabsContent>
 
-        {isAdmin ? (
+        {!apiMode && isAdmin ? (
           <TabsContent value="positions" className="mt-0">
             <SchoolPositionAssignmentsPanel assigneeType="STAFF" />
           </TabsContent>
@@ -617,43 +723,108 @@ export default function UsersPage() {
                 autoComplete="email"
                 required
               />
-              <FloatingInput
-                id="staff-password"
-                label="Temporary password"
-                type="password"
-                value={createForm.password}
-                onChange={(e) => setCreateForm((f) => ({ ...f, password: e.target.value }))}
-              />
-              <div className="flex items-center justify-between gap-3 rounded-sm border border-border bg-muted/30 px-3 py-2 md:col-span-2">
-                <div>
-                  <p className="text-sm font-medium text-foreground">Account is active</p>
-                  <p className="text-xs text-muted-foreground">
-                    Inactive accounts cannot sign in until they are re-enabled.
-                  </p>
-                </div>
-                <Switch
-                  checked={createForm.isActive}
-                  onCheckedChange={(checked) =>
-                    setCreateForm((f) => ({ ...f, isActive: checked }))
-                  }
-                />
-              </div>
+              {apiMode ? (
+                <>
+                  {authProfile?.is_platform_admin ? (
+                    <FloatingInput
+                      id="staff-tenant-id"
+                      label="School tenant ID"
+                      value={createForm.tenantId}
+                      onChange={(e) =>
+                        setCreateForm((f) => ({ ...f, tenantId: e.target.value }))
+                      }
+                    />
+                  ) : null}
+                  <div className="space-y-1">
+                    <label className="text-sm font-medium text-foreground" htmlFor="staff-role">
+                      Account role
+                    </label>
+                    <Select
+                      value={createForm.role}
+                      onValueChange={(value) =>
+                        setCreateForm((f) => ({ ...f, role: value as UserRole }))
+                      }
+                    >
+                      <SelectTrigger id="staff-role" className="h-10 px-3">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="user">Staff</SelectItem>
+                        <SelectItem value="admin">Administrator</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <FloatingInput
+                    id="staff-password"
+                    label="Temporary password"
+                    type="password"
+                    value={createForm.password}
+                    onChange={(e) =>
+                      setCreateForm((f) => ({ ...f, password: e.target.value }))
+                    }
+                  />
+                  <div className="flex items-center justify-between gap-3 rounded-sm border border-border bg-muted/30 px-3 py-2 md:col-span-2">
+                    <div>
+                      <p className="text-sm font-medium text-foreground">Account is active</p>
+                      <p className="text-xs text-muted-foreground">
+                        Inactive accounts cannot sign in until they are re-enabled.
+                      </p>
+                    </div>
+                    <Switch
+                      checked={createForm.isActive}
+                      onCheckedChange={(checked) =>
+                        setCreateForm((f) => ({ ...f, isActive: checked }))
+                      }
+                    />
+                  </div>
+                </>
+              )}
             </div>
 
-            <div className="space-y-2">
-              <div>
-                <p className="text-sm font-medium text-foreground">Role assignments</p>
-                <p className="text-xs text-muted-foreground">
-                  Branch-level roles must be tied to a single campus.
-                </p>
+            {!apiMode ? (
+              <div className="space-y-2">
+                <div>
+                  <p className="text-sm font-medium text-foreground">Role assignments</p>
+                  <p className="text-xs text-muted-foreground">
+                    Branch-level roles must be tied to a single campus.
+                  </p>
+                </div>
+                <AssignmentEditor
+                  rows={createAssignments}
+                  roles={effectiveRoles}
+                  branches={branches}
+                  onChange={setCreateAssignments}
+                />
               </div>
-              <AssignmentEditor
-                rows={createAssignments}
-                roles={effectiveRoles}
-                branches={branches}
-                onChange={setCreateAssignments}
-              />
-            </div>
+            ) : null}
+
+            {invitationUrl ? (
+              <div className="space-y-2 rounded-sm border border-border bg-muted/30 p-3">
+                <p className="text-sm font-medium text-foreground">Invitation link</p>
+                <Input
+                  aria-label="Invitation link"
+                  readOnly
+                  value={invitationUrl}
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-9"
+                  onClick={() => {
+                    void navigator.clipboard
+                      .writeText(invitationUrl)
+                      .then(() => toast.success('Invitation link copied.'))
+                      .catch(() => toast.error('Could not copy the invitation link.'));
+                  }}
+                >
+                  Copy invitation link
+                </Button>
+              </div>
+            ) : null}
 
             <DialogFooter className="gap-2">
               <Button
@@ -665,7 +836,7 @@ export default function UsersPage() {
                 Cancel
               </Button>
               <Button className="h-9" onClick={() => void submitCreate()} disabled={creating}>
-                {creating ? 'Creating' : 'Create account'}
+                {creating ? 'Creating' : apiMode ? 'Send invitation' : 'Create account'}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -712,9 +883,31 @@ export default function UsersPage() {
                   onCheckedChange={(checked) => setEditForm((f) => ({ ...f, isActive: checked }))}
                 />
               </div>
+              {apiMode ? (
+                <div className="space-y-1 md:col-span-2">
+                  <label className="text-sm font-medium text-foreground" htmlFor="edit-account-role">
+                    Account role
+                  </label>
+                  <Select
+                    value={editForm.role}
+                    onValueChange={(value) =>
+                      setEditForm((f) => ({ ...f, role: value as UserRole }))
+                    }
+                  >
+                    <SelectTrigger id="edit-account-role" className="h-10 px-3">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="user">Staff</SelectItem>
+                      <SelectItem value="admin">Administrator</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              ) : null}
             </div>
 
-            <div className="space-y-2">
+            {!apiMode ? (
+              <div className="space-y-2">
               <div>
                 <p className="text-sm font-medium text-foreground">Role assignments</p>
                 <p className="text-xs text-muted-foreground">
@@ -727,7 +920,8 @@ export default function UsersPage() {
                 branches={branches}
                 onChange={setEditAssignments}
               />
-            </div>
+              </div>
+            ) : null}
 
             <DialogFooter className="gap-2">
               <Button

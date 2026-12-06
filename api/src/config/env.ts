@@ -8,6 +8,11 @@ const environmentSchema = z.object({
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
     .default("info"),
   SERVICE_NAME: z.string().trim().min(1).default("darasa360-api"),
+  CLIENT_ORIGIN: z
+    .string()
+    .url()
+    .default("http://localhost:3000")
+    .transform((value) => new URL(value).origin),
 });
 
 const result = environmentSchema.safeParse(process.env);
@@ -22,4 +27,6 @@ export const config = {
   metricsHost: result.data.METRICS_HOST,
   logLevel: result.data.LOG_LEVEL,
   serviceName: result.data.SERVICE_NAME,
+  clientOrigin: result.data.CLIENT_ORIGIN,
+  secureCookies: process.env.NODE_ENV === "production",
 };

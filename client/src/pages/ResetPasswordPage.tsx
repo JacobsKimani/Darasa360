@@ -15,12 +15,31 @@ import {
 } from '@/components/ui/form';
 import { FloatingInput } from '@/components/ui/floating-input';
 import { useAuth } from '@/contexts/AuthContext';
+import { isApiAuthMode } from '@/lib/auth-api';
 import { useUiStore } from '@/stores/useUiStore';
 
+const apiAuthEnabled = isApiAuthMode();
 const resetPasswordSchema = z
   .object({
+    currentPassword: z.string(),
     password: z.string().min(8, 'Password must be at least 8 characters long.'),
     confirmPassword: z.string().min(1, 'Please confirm your password.'),
+  })
+  .superRefine((data, context) => {
+    if (apiAuthEnabled && data.currentPassword.length === 0) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Enter your current password.',
+        path: ['currentPassword'],
+      });
+    }
+    if (apiAuthEnabled && data.password.length < 12) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Password must be at least 12 characters long.',
+        path: ['password'],
+      });
+    }
   })
   .refine((data) => data.password === data.confirmPassword, {
     message: 'Passwords do not match.',
@@ -39,13 +58,17 @@ export default function ResetPasswordPage() {
 
   const form = useForm<ResetPasswordValues>({
     resolver: zodResolver(resetPasswordSchema),
-    defaultValues: { password: '', confirmPassword: '' },
+    defaultValues: { currentPassword: '', password: '', confirmPassword: '' },
   });
 
   const handleReset = async (values: ResetPasswordValues) => {
     setServerError(null);
     try {
-      await updatePassword(values.password);
+      if (apiAuthEnabled) {
+        await updatePassword(values.password, values.currentPassword);
+      } else {
+        await updatePassword(values.password);
+      }
       toast.success('Password updated successfully.');
       navigate('/', { replace: true });
     } catch (err) {
@@ -98,7 +121,7 @@ export default function ResetPasswordPage() {
               Set new password.
             </h1>
             <p className="mt-1.5 text-sm text-muted-foreground">
-              Choose a strong password of at least 8 characters.
+              Choose a strong password of at least {apiAuthEnabled ? '12' : '8'} characters.
             </p>
           </div>
 
@@ -123,6 +146,26 @@ export default function ResetPasswordPage() {
           ) : (
             <Form {...form}>
               <form onSubmit={form.handleSubmit(handleReset)} className="space-y-4" noValidate>
+                {apiAuthEnabled ? (
+                  <FormField
+                    control={form.control}
+                    name="currentPassword"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormControl>
+                          <FloatingInput
+                            type="password"
+                            label="Current password"
+                            autoComplete="current-password"
+                            startIcon={<KeyRound className="h-4 w-4" />}
+                            {...field}
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                ) : null}
                 <FormField
                   control={form.control}
                   name="password"

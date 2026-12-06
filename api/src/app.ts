@@ -1,6 +1,8 @@
 import express from "express";
+import cors from "cors";
 import { randomUUID } from "node:crypto";
 import { pinoHttp } from "pino-http";
+import { config } from "./config/env.js";
 import { logger } from "./config/logger.js";
 import {
   getRequestTraceContext,
@@ -10,8 +12,12 @@ import {
   createMpesaRouter,
   mpesaErrorHandler,
 } from "./modules/mpesa/mpesa.routes.js";
+import {
+  createAuthRouter,
+  type AuthRouterOptions,
+} from "./modules/auth/auth.routes.js";
 
-export function createApp(): express.Express {
+export function createApp(options: { auth?: AuthRouterOptions } = {}): express.Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -56,6 +62,20 @@ export function createApp(): express.Express {
     }),
   );
   app.use(observeHttpRequest);
+  app.use(
+    cors({
+      origin: config.clientOrigin,
+      credentials: true,
+      methods: ["GET", "POST", "PATCH", "OPTIONS"],
+      allowedHeaders: [
+        "Content-Type",
+        "Authorization",
+        "X-Mpesa-Api-Key",
+        "X-CSRF-Token",
+        "X-Request-Id",
+      ],
+    }),
+  );
   app.use(express.json({ limit: "1mb" }));
 
   const healthCheck: express.RequestHandler = (_request, response) => {
@@ -66,6 +86,7 @@ export function createApp(): express.Express {
   app.get("/health/live", healthCheck);
   app.get("/health/ready", healthCheck);
 
+  app.use("/api/v1/auth", createAuthRouter(options.auth));
   app.use("/api/v1/mpesa", createMpesaRouter());
   app.use("/api/payments/mpesa", createMpesaRouter());
   app.use(mpesaErrorHandler);

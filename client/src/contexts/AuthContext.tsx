@@ -1,8 +1,17 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { Context, ReactNode } from 'react';
-import { localData, type LocalSession as Session, type LocalUser as User } from '@/lib/local-data';
+import { localData } from '@/lib/local-data';
 import { fetchProfile, fetchTenant, touchLastLogin } from '@/lib/api';
 import type { Profile, Role } from '@/types/types';
+import {
+  acceptServerInvitation,
+  changeServerPassword,
+  fetchServerSession,
+  isApiAuthMode,
+  signInWithServer,
+  signOutFromServer,
+} from '@/lib/auth-api';
+import { toast } from 'sonner';
 
 interface SignUpInput {
   email: string;
@@ -15,6 +24,9 @@ interface SignUpResult {
   requiresEmailConfirmation: boolean;
 }
 
+type User = { id: string; email: string };
+type Session = { user: User };
+
 interface AuthContextValue {
   session: Session | null;
   user: User | null;
@@ -23,8 +35,9 @@ interface AuthContextValue {
   loading: boolean;
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (input: SignUpInput) => Promise<SignUpResult>;
+  acceptInvitation: (token: string, password: string) => Promise<void>;
   sendPasswordReset: (email: string) => Promise<void>;
-  updatePassword: (newPassword: string) => Promise<void>;
+  updatePassword: (newPassword: string, currentPassword?: string) => Promise<void>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   setDevRole: (roleType: 'platform_admin' | 'school_admin' | 'user' | string, customRole?: Role | null) => void;
@@ -53,6 +66,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
+
+    if (isApiAuthMode()) {
+      void fetchServerSession()
+        .then((serverSession) => {
+          if (!active) return;
+          setSession(
+            serverSession
+              ? ({
+                  user: { id: serverSession.id, email: serverSession.email },
+                })
+              : null,
+          );
+          setProfile(serverSession?.profile ?? null);
+        })
+        .catch((error: unknown) => {
+          if (!active) return;
+          setSession(null);
+          setProfile(null);
+          toast.error(
+            error instanceof Error
+              ? error.message
+              : 'Unable to validate your session with the authentication service.',
+          );
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+
+      return () => {
+        active = false;
+      };
+    }
 
     localData.auth.getSession().then(async ({ data }) => {
       if (!active) return;
@@ -87,6 +132,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!EMAIL_PATTERN.test(normalizedEmail)) {
       throw new Error('Enter a valid email address.');
     }
+    if (isApiAuthMode()) {
+      const serverSession = await signInWithServer(normalizedEmail, password);
+      setSession({
+        user: { id: serverSession.id, email: serverSession.email },
+      });
+      setProfile(serverSession.profile);
+      return;
+    }
+
     const { data, error } = await localData.auth.signInWithPassword({
       email: normalizedEmail,
       password,
@@ -117,7 +171,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await touchLastLogin(data.user.id);
   }, []);
 
-  const signUp = useCallback(async ({ email, password, firstName, lastName }: SignUpInput) => {
+  const signUp = useCallback(async ({
+    email,
+    password,
+    firstName,
+    lastName,
+  }: SignUpInput) => {
     const normalizedEmail = email.trim().toLowerCase();
     if (!EMAIL_PATTERN.test(normalizedEmail)) {
       throw new Error('Enter a valid email address.');
@@ -125,6 +184,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (password.length < 8) {
       throw new Error('Password must be at least 8 characters long.');
     }
+    if (isApiAuthMode()) {
+      throw new Error('Account creation is invitation-only. Ask your school administrator for an invitation.');
+    }
+
     const { data, error } = await localData.auth.signUp({
       email: normalizedEmail,
       password,
@@ -147,7 +210,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return { requiresEmailConfirmation: !data.session };
   }, [loadProfile]);
 
+  const acceptInvitation = useCallback(async (token: string, password: string) => {
+    if (!isApiAuthMode()) {
+      throw new Error('Invitation acceptance is only available with API authentication enabled.');
+    }
+    if (password.length < 12) {
+      throw new Error('Password must be at least 12 characters long.');
+    }
+    const serverSession = await acceptServerInvitation(token, password);
+    setSession({
+      user: { id: serverSession.id, email: serverSession.email },
+    });
+    setProfile(serverSession.profile);
+  }, []);
+
   const signOut = useCallback(async () => {
+    if (isApiAuthMode()) {
+      await signOutFromServer();
+      setProfile(null);
+      setSession(null);
+      return;
+    }
     await localData.auth.signOut();
     setProfile(null);
     setSession(null);
@@ -157,6 +240,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const normalizedEmail = email.trim().toLowerCase();
     if (!EMAIL_PATTERN.test(normalizedEmail)) {
       throw new Error('Enter a valid email address.');
+    }
+    if (isApiAuthMode()) {
+      throw new Error('Password recovery is not configured. Contact your school administrator.');
     }
     const redirectTo =
       typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
@@ -173,9 +259,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const updatePassword = useCallback(async (newPassword: string) => {
+  const updatePassword = useCallback(async (newPassword: string, currentPassword?: string) => {
     if (newPassword.length < 8) {
       throw new Error('Password must be at least 8 characters long.');
+    }
+    if (isApiAuthMode()) {
+      if (!currentPassword) {
+        throw new Error('Enter your current password to continue.');
+      }
+      await changeServerPassword(currentPassword, newPassword);
+      return;
     }
     throw new Error('Password changes are unavailable in the local demo.');
   }, []);
@@ -185,10 +278,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const userId = session?.user.id;
   const refreshProfile = useCallback(async () => {
     if (!userId) return;
+    if (isApiAuthMode()) {
+      const serverSession = await fetchServerSession();
+      setSession(
+        serverSession
+          ? ({
+              user: { id: serverSession.id, email: serverSession.email },
+            })
+          : null,
+      );
+      setProfile(serverSession?.profile ?? null);
+      return;
+    }
     await loadProfile(userId);
   }, [loadProfile, userId]);
 
   const setDevRole = useCallback((roleType: 'platform_admin' | 'school_admin' | 'user' | string, customRole?: Role | null) => {
+    if (isApiAuthMode()) return;
     if (roleType === 'platform_admin') {
       setDevRoleState(null);
       setProfile((prev) => (prev ? { ...prev, is_platform_admin: true, role: 'admin' } : prev));
@@ -213,13 +319,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loading,
       signIn,
       signUp,
+      acceptInvitation,
       sendPasswordReset,
       updatePassword,
       signOut,
       refreshProfile,
       setDevRole,
     }),
-    [session, profile, devRole, loading, signIn, signUp, sendPasswordReset, updatePassword, signOut, refreshProfile, setDevRole]
+    [session, profile, devRole, loading, signIn, signUp, acceptInvitation, sendPasswordReset, updatePassword, signOut, refreshProfile, setDevRole]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

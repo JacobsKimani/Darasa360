@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import LandingPage from './pages/LandingPage';
+import AcceptInvitationPage from './pages/AcceptInvitationPage';
 import NotFoundPage from './pages/NotFoundPage';
 import LoginPage from './pages/LoginPage';
 import ResetPasswordPage from './pages/ResetPasswordPage';
@@ -103,6 +104,7 @@ export const routes: RouteConfig[] = [
   { name: 'Welcome', path: '/welcome', element: <LandingPage />, public: true },
   { name: 'Not Found', path: '/404', element: <NotFoundPage fullScreen />, public: true },
   { name: 'Login', path: '/login', element: <LoginPage />, public: true },
+  { name: 'Accept Invitation', path: '/accept-invitation', element: <AcceptInvitationPage />, public: true },
   { name: 'Reset Password', path: '/reset-password', element: <ResetPasswordPage />, public: true },
   { name: 'Demo Status', path: '/demo/status', element: <DemoStatusPage />, public: true },
   { name: 'School Registration', path: '/register', element: <SchoolRegistrationPage />, public: true },

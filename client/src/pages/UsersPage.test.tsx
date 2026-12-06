@@ -62,6 +62,10 @@ vi.mock('@/contexts/WorkspaceContext', () => ({
   useWorkspace: () => mocks.workspace,
 }));
 
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ profile: null }),
+}));
+
 describe('UsersPage', () => {
   it('shows staff position assignments in a separate tab', async () => {
     const user = userEvent.setup();

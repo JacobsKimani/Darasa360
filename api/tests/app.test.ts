@@ -25,4 +25,20 @@ describe("health endpoints", () => {
     );
     expect(response.headers["x-request-id"]).not.toBe("untrusted-value");
   });
+
+  it("allows browser authentication and M-Pesa API headers", async () => {
+    const response = await request(app)
+      .options("/api/v1/mpesa/stk-push")
+      .set("Origin", "http://localhost:3000")
+      .set("Access-Control-Request-Method", "POST")
+      .set(
+        "Access-Control-Request-Headers",
+        "content-type,authorization,x-mpesa-api-key",
+      );
+
+    expect(response.status).toBe(204);
+    expect(response.headers["access-control-allow-origin"]).toBe(
+      "http://localhost:3000",
+    );
+  });
 });

@@ -8,6 +8,13 @@
       "when": 1796484562777,
       "tag": "0000_confused_network",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796577600000,
+      "tag": "0001_authentication",
+      "breakpoints": true
     }
   ]
 }

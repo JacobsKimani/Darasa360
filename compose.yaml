@@ -21,8 +21,8 @@ services:
       - "127.0.0.1:3000:3000"
     volumes:
       - grafana-data:/var/lib/grafana
-      - ./api/observability/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./api/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./api/src/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./api/src/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
 
 volumes:
   prometheus-data:
